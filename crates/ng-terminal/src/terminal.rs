@@ -365,15 +365,15 @@ async fn handle_user(
         AlreadyAttached,
         NotFound,
     }
+    let Ok(parsed_uuid) = Uuid::parse_str(&agent_uuid) else {
+        warn!(target: "terminal", agent_uuid = %agent_uuid, "User connection rejected: invalid UUID format");
+        return;
+    };
+    let session_key = TerminalSessionKey {
+        agent_uuid: parsed_uuid,
+        terminal_id,
+    };
     let slot_result = {
-        let Ok(parsed_uuid) = Uuid::parse_str(&agent_uuid) else {
-            warn!(target: "terminal", agent_uuid = %agent_uuid, "User connection rejected: invalid UUID format");
-            return;
-        };
-        let session_key = TerminalSessionKey {
-            agent_uuid: parsed_uuid,
-            terminal_id,
-        };
         let mut sessions = state
             .sessions
             .write()
@@ -435,10 +435,27 @@ async fn handle_user(
         }
     });
 
+    let recv_handle = recv_task.abort_handle();
+    let send_handle = send_task.abort_handle();
+
     tokio::select! {
         biased;
         _ = recv_task => {},
         _ = send_task => {},
+    }
+
+    // 无论哪端先断开，都 abort 另一个悬挂的 task，防止资源泄漏
+    recv_handle.abort();
+    send_handle.abort();
+
+    // 从 sessions 移除 slot：令 Agent 侧的 tx_to_user 全部 drop，
+    // 进而关闭 Agent 侧 recv_task 的 rx_from_user，触发 handle_agent 自身清理
+    {
+        let mut sessions = state
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.remove(&session_key);
     }
 
     info!(target: "terminal", agent_uuid = %agent_uuid, terminal_id = %terminal_id, "User terminal disconnected");

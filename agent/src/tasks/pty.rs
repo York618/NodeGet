@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
-use tokio::{sync::mpsc, task};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::time::Duration;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task;
 use tokio_tungstenite::tungstenite::Bytes;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::{WebSocketStream, connect_async_tls_with_config};
@@ -89,6 +91,29 @@ impl Drop for TerminalIdGuard {
     }
 }
 
+/// 全局 WebShell 并发信号量，首次建立连接时按配置初始化，热重载后容量不变。
+static WEBSHELL_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// WebShell 会话最长持续时间；超时后 Server 侧主动关闭，防止资源被长期占用。
+const WEBSHELL_SESSION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// 获取（或首次初始化）WebShell 并发信号量。
+///
+/// 容量由配置 `max_webshell_sessions` 决定；配置未加载时回退到默认值 10。
+/// 使用 `OnceLock` 确保容量只在第一次 WebShell 连接时确定，热重载不改变容量。
+fn get_or_init_webshell_semaphore() -> Arc<Semaphore> {
+    WEBSHELL_SEMAPHORE
+        .get_or_init(|| {
+            let max = AGENT_CONFIG
+                .get()
+                .and_then(|lock| lock.read().ok())
+                .map(|guard| guard.max_webshell_sessions_or_default())
+                .unwrap_or(10);
+            Arc::new(Semaphore::new(max))
+        })
+        .clone()
+}
+
 /// 处理 PTY WebSocket URL，建立连接并启动终端会话。
 ///
 /// - `url` - WebSocket URL（可能包含解析错误）
@@ -113,6 +138,12 @@ pub async fn handle_pty_url(
             return Err(NodegetError::Other(e));
         }
     };
+
+    // 并发数量门控：超出上限时立即拒绝，不排队等待
+    let semaphore = get_or_init_webshell_semaphore();
+    let _permit = semaphore
+        .try_acquire_owned()
+        .map_err(|_| NodegetError::Other("WebShell session limit reached, try again later".to_owned()))?;
 
     let guard = TerminalIdGuard::reserve(terminal_id)?;
 
@@ -351,6 +382,11 @@ where
             // "reader task 永不退出" 的泄漏（尤其在 Windows ConPTY `read` 即便
             // slave 关闭后仍可能长时间 block 的场景下）。
             pty_to_ws_task.abort();
+        }
+        () = tokio::time::sleep(WEBSHELL_SESSION_TIMEOUT) => {
+            info!("WebShell session timeout after {} minutes, closing.", WEBSHELL_SESSION_TIMEOUT.as_secs() / 60);
+            pty_to_ws_task.abort();
+            ws_to_pty_task.abort();
         }
     }
 

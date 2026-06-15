@@ -24,6 +24,8 @@ pub const DEFAULT_STATIC_REPORT_INTERVAL_MS: u64 = 300_000;
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 1000;
 /// 默认执行命令输出最大字符数
 pub const DEFAULT_EXEC_MAX_CHARACTER: usize = 10_000;
+/// 默认 WebShell 最大并发会话数
+pub const DEFAULT_MAX_WEBSHELL_SESSIONS: usize = 10;
 /// 默认 IP 地址获取服务提供商
 pub const DEFAULT_IP_PROVIDER: IpProvider = IpProvider::Cloudflare;
 /// 默认 NTP 服务器地址
@@ -68,6 +70,9 @@ pub struct AgentConfig {
     /// 网卡选择列表（按 interface_name 匹配），用于 Dynamic Summary 上报。
     /// 若指定且非空，则仅统计列表中的网卡；否则回退到默认排除逻辑。
     pub dynamic_summary_select_network_interface: Option<Vec<String>>,
+
+    /// WebShell 最大并发会话数，默认 10；设为 0 表示禁止所有 WebShell
+    pub max_webshell_sessions: Option<usize>,
 
     /// 服务器列表，每个条目对应一个 Server 连接
     pub server: Option<Vec<Server>>,
@@ -214,6 +219,12 @@ impl AgentConfig {
     #[must_use]
     pub fn ntp_server_or_default(&self) -> &str {
         self.ntp_server.as_deref().unwrap_or(DEFAULT_NTP_SERVER)
+    }
+
+    /// 获取 WebShell 最大并发会话数，未配置时使用默认值（10）。
+    #[must_use]
+    pub fn max_webshell_sessions_or_default(&self) -> usize {
+        self.max_webshell_sessions.unwrap_or(DEFAULT_MAX_WEBSHELL_SESSIONS)
     }
 
     /// 从指定路径读取并解析 Agent 配置。
